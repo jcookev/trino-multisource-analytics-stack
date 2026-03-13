@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.env
+.env.real
+.env.*
+!.env.example
+!.env.real.example
+run_results.txt
+verify_out.txt
+.DS_Store
+Thumbs.db

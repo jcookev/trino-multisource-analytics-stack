@@ -1,0 +1,22 @@
+name: Compose Validate
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose syntax
+        run: docker compose config -q
+
+      - name: Verify helper scripts are present
+        run: |
+          test -f scripts/verify-trino.sh
+          test -f scripts/verify-trino.ps1

@@ -1,0 +1,245 @@
+name: trino-stack
+
+services:
+  mongo:
+    image: mongo:7
+    container_name: trino-mongo
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=${MONGO_INITDB_ROOT_USERNAME:-root}
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_INITDB_ROOT_PASSWORD:-rootpass}
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet \"mongodb://$${MONGO_INITDB_ROOT_USERNAME}:$${MONGO_INITDB_ROOT_PASSWORD}@localhost:27017/admin\" --eval \"db.runCommand({ ping: 1 }).ok\" | grep 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - mongo-data:/data/db
+      - ./seed/mongo:/docker-entrypoint-initdb.d:ro
+
+  postgres:
+    image: postgres:16
+    container_name: trino-postgres
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-pguser}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-pgpass}
+      - POSTGRES_DB=${POSTGRES_DB:-appdb}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./seed/postgres:/docker-entrypoint-initdb.d:ro
+
+  superset-db:
+    image: postgres:16
+    container_name: trino-superset-db
+    environment:
+      - POSTGRES_USER=${SUPERSET_META_DB_USER:-superset}
+      - POSTGRES_PASSWORD=${SUPERSET_META_DB_PASSWORD:-superset}
+      - POSTGRES_DB=${SUPERSET_META_DB_NAME:-superset}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    volumes:
+      - superset-db-data:/var/lib/postgresql/data
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-28T09-55-16Z
+    container_name: trino-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      - MINIO_ROOT_USER=${MINIO_ROOT_USER:-minioadmin}
+      - MINIO_ROOT_PASSWORD=${MINIO_ROOT_PASSWORD:-minioadmin}
+    volumes:
+      - minio-data:/data
+
+  minio-mc:
+    image: minio/mc:RELEASE.2025-05-21T01-59-54Z
+    container_name: trino-minio-mc
+    depends_on:
+      minio:
+        condition: service_started
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set local http://minio:9000 ${MINIO_ROOT_USER:-minioadmin} ${MINIO_ROOT_PASSWORD:-minioadmin}) do sleep 1; done;
+      /usr/bin/mc mb -p local/${S3_BUCKET:-demo-bucket} || true;
+      exit 0;
+      "
+
+  metastore-db:
+    image: mysql:8.0
+    container_name: trino-metastore-db
+    environment:
+      - MYSQL_DATABASE=metastore
+      - MYSQL_USER=metastore
+      - MYSQL_PASSWORD=metastore
+      - MYSQL_ROOT_PASSWORD=metastore-root
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u metastore -pmetastore"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    volumes:
+      - metastore-db-data:/var/lib/mysql
+
+  hive-metastore:
+    image: bitsondatadev/hive-metastore:latest
+    container_name: trino-hive-metastore
+    depends_on:
+      metastore-db:
+        condition: service_healthy
+    environment:
+      - METASTORE_DB_HOSTNAME=metastore-db
+      - AWS_ACCESS_KEY_ID=${TRINO_S3_ACCESS_KEY:-minioadmin}
+      - AWS_SECRET_ACCESS_KEY=${TRINO_S3_SECRET_KEY:-minioadmin}
+      - AWS_SESSION_TOKEN=${TRINO_S3_SESSION_TOKEN:-}
+      - AWS_REGION=${TRINO_S3_REGION:-eu-west-1}
+      - AWS_DEFAULT_REGION=${TRINO_S3_REGION:-eu-west-1}
+      - HADOOP_CLIENT_OPTS=-Dfs.s3.impl=org.apache.hadoop.fs.s3a.S3AFileSystem -Dfs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem -Dfs.s3a.endpoint=${TRINO_S3_ENDPOINT:-http://minio:9000} -Dfs.s3a.path.style.access=${TRINO_S3_PATH_STYLE_ACCESS:-true}
+    volumes:
+      - ./trino/hive/metastore-site.xml:/opt/apache-hive-metastore-3.0.0-bin/conf/metastore-site.xml:ro
+
+  trino:
+    image: trinodb/trino:latest
+    container_name: trino-server
+    depends_on:
+      mongo:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      hive-metastore:
+        condition: service_started
+      minio-mc:
+        condition: service_completed_successfully
+    environment:
+      - TRINO_MONGO_URI=${TRINO_MONGO_URI:-mongodb://root:rootpass@mongo:27017/?authSource=admin}
+      - TRINO_MONGO_DEV_URI=${TRINO_MONGO_DEV_URI:-mongodb://root:rootpass@mongo:27017/?authSource=admin}
+      - TRINO_POSTGRES_JDBC_URL=${TRINO_POSTGRES_JDBC_URL:-jdbc:postgresql://postgres:5432/appdb}
+      - TRINO_POSTGRES_USER=${TRINO_POSTGRES_USER:-pguser}
+      - TRINO_POSTGRES_PASSWORD=${TRINO_POSTGRES_PASSWORD:-pgpass}
+      - TRINO_S3_REGION=${TRINO_S3_REGION:-eu-west-1}
+      - TRINO_S3_ENDPOINT=${TRINO_S3_ENDPOINT:-http://minio:9000}
+      - TRINO_S3_PATH_STYLE_ACCESS=${TRINO_S3_PATH_STYLE_ACCESS:-true}
+      - TRINO_S3_ACCESS_KEY=${TRINO_S3_ACCESS_KEY:-minioadmin}
+      - TRINO_S3_SECRET_KEY=${TRINO_S3_SECRET_KEY:-minioadmin}
+    ports:
+      - "8088:8080"
+    volumes:
+      - ./trino/etc/config.properties:/etc/trino/config.properties:ro
+      - ./trino/etc/node.properties:/etc/trino/node.properties:ro
+      - ./trino/catalog:/etc/trino/catalog:ro
+
+  superset-init:
+    build:
+      context: .
+      dockerfile: superset/Dockerfile
+    container_name: trino-superset-init
+    depends_on:
+      trino:
+        condition: service_started
+      superset-db:
+        condition: service_healthy
+    environment:
+      - SUPERSET_HOME=/app/superset_home
+      - SUPERSET_CONFIG_PATH=/app/pythonpath/superset_config.py
+      - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY:-trino-superset-dev-secret-key-change-me}
+      - SUPERSET_DATABASE_URI=${SUPERSET_DATABASE_URI:-postgresql+psycopg2://superset:superset@superset-db:5432/superset}
+      - SUPERSET_LOAD_EXAMPLES=${SUPERSET_LOAD_EXAMPLES:-no}
+      - SUPERSET_ADMIN_USERNAME=${SUPERSET_ADMIN_USERNAME:-admin}
+      - SUPERSET_ADMIN_FIRSTNAME=${SUPERSET_ADMIN_FIRSTNAME:-Superset}
+      - SUPERSET_ADMIN_LASTNAME=${SUPERSET_ADMIN_LASTNAME:-Admin}
+      - SUPERSET_ADMIN_EMAIL=${SUPERSET_ADMIN_EMAIL:-admin@superset.local}
+      - SUPERSET_ADMIN_PASSWORD=${SUPERSET_ADMIN_PASSWORD:-admin}
+      - SUPERSET_TRINO_BASE_URI=${SUPERSET_TRINO_BASE_URI:-trino://superset@trino:8080}
+      - SUPERSET_TRINO_DATABASE_NAME=${SUPERSET_TRINO_DATABASE_NAME:-trino}
+      - SUPERSET_TRINO_URI=${SUPERSET_TRINO_URI:-trino://superset@trino:8080}
+      - SUPERSET_TRINO_HIVE_DATABASE_NAME=${SUPERSET_TRINO_HIVE_DATABASE_NAME:-trino_hive}
+      - SUPERSET_TRINO_HIVE_URI=${SUPERSET_TRINO_HIVE_URI:-trino://superset@trino:8080/hive}
+      - SUPERSET_TRINO_MONGODB_DATABASE_NAME=${SUPERSET_TRINO_MONGODB_DATABASE_NAME:-trino_mongodb}
+      - SUPERSET_TRINO_MONGODB_URI=${SUPERSET_TRINO_MONGODB_URI:-trino://superset@trino:8080/mongodb}
+      - SUPERSET_TRINO_MONGODB_DEV_DATABASE_NAME=${SUPERSET_TRINO_MONGODB_DEV_DATABASE_NAME:-trino_mongodb_dev}
+      - SUPERSET_TRINO_MONGODB_DEV_URI=${SUPERSET_TRINO_MONGODB_DEV_URI:-trino://superset@trino:8080/mongodb_dev}
+      - SUPERSET_TRINO_POSTGRESQL_DATABASE_NAME=${SUPERSET_TRINO_POSTGRESQL_DATABASE_NAME:-trino_postgresql}
+      - SUPERSET_TRINO_POSTGRESQL_URI=${SUPERSET_TRINO_POSTGRESQL_URI:-trino://superset@trino:8080/postgresql}
+      - SUPERSET_TRINO_INTEGRATION_DATABASE_NAME=${SUPERSET_TRINO_INTEGRATION_DATABASE_NAME:-trino_integration}
+      - SUPERSET_TRINO_INTEGRATION_URI=${SUPERSET_TRINO_INTEGRATION_URI:-trino://superset@trino:8080/hive/integration}
+      - TRINO_HOST=trino
+      - TRINO_PORT=8080
+      - TRINO_MONGO_URI=${TRINO_MONGO_URI:-}
+      - TRINO_MONGO_DEV_URI=${TRINO_MONGO_DEV_URI:-}
+      - TRINO_MONGO_SCHEMA_SYNC_ENABLED=${TRINO_MONGO_SCHEMA_SYNC_ENABLED:-true}
+      - TRINO_MONGO_SCHEMA_SYNC_SAMPLE_SIZE=${TRINO_MONGO_SCHEMA_SYNC_SAMPLE_SIZE:-500}
+      - TRINO_MONGO_SCHEMA_SYNC_DATABASES=${TRINO_MONGO_SCHEMA_SYNC_DATABASES:-}
+      - TRINO_MONGO_SCHEMA_SYNC_COLLECTIONS=${TRINO_MONGO_SCHEMA_SYNC_COLLECTIONS:-}
+      - TRINO_MONGO_SCHEMA_SYNC_FULL_SCAN=${TRINO_MONGO_SCHEMA_SYNC_FULL_SCAN:-false}
+      - TRINO_MONGO_DEV_SCHEMA_SYNC_DATABASES=${TRINO_MONGO_DEV_SCHEMA_SYNC_DATABASES:-}
+      - TRINO_MONGO_DEV_SCHEMA_SYNC_COLLECTIONS=${TRINO_MONGO_DEV_SCHEMA_SYNC_COLLECTIONS:-}
+      - TRINO_MONGO_DEV_SCHEMA_SYNC_FULL_SCAN=${TRINO_MONGO_DEV_SCHEMA_SYNC_FULL_SCAN:-false}
+      - TRINO_HIVE_SCHEMA=${TRINO_HIVE_SCHEMA:-integration}
+      - TRINO_HIVE_SCHEMA_LOCATION=${TRINO_HIVE_SCHEMA_LOCATION:-}
+      - TRINO_S3_PUBLIC_LOCATION=${TRINO_S3_PUBLIC_LOCATION:-}
+      - TRINO_ALLOW_TABLE_CREATE=${TRINO_ALLOW_TABLE_CREATE:-false}
+      - TRINO_S3_JWT_MATERIALIZE=${TRINO_S3_JWT_MATERIALIZE:-false}
+      - TRINO_S3_REGION=${TRINO_S3_REGION:-}
+      - TRINO_S3_ENDPOINT=${TRINO_S3_ENDPOINT:-}
+      - TRINO_S3_PATH_STYLE_ACCESS=${TRINO_S3_PATH_STYLE_ACCESS:-}
+      - TRINO_S3_ACCESS_KEY=${TRINO_S3_ACCESS_KEY:-}
+      - TRINO_S3_SECRET_KEY=${TRINO_S3_SECRET_KEY:-}
+      - TRINO_S3_SESSION_TOKEN=${TRINO_S3_SESSION_TOKEN:-}
+      - TARGET_S3_OUTPUT_PATH=${TARGET_S3_OUTPUT_PATH:-}
+      - TARGET_AWS_REGION=${TARGET_AWS_REGION:-}
+      - TARGET_AWS_ACCESS_KEY_ID=${TARGET_AWS_ACCESS_KEY_ID:-}
+      - TARGET_AWS_SECRET_ACCESS_KEY=${TARGET_AWS_SECRET_ACCESS_KEY:-}
+      - TARGET_AWS_SESSION_TOKEN=${TARGET_AWS_SESSION_TOKEN:-}
+      - TARGET_S3_ENDPOINT=${TARGET_S3_ENDPOINT:-}
+      - TARGET_S3_PATH_STYLE_ACCESS=${TARGET_S3_PATH_STYLE_ACCESS:-}
+    volumes:
+      - superset-home:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+      - ./superset/init-superset.sh:/app/docker/init-superset.sh:ro
+    command: ["/bin/sh", "/app/docker/init-superset.sh"]
+    restart: "no"
+
+  superset:
+    build:
+      context: .
+      dockerfile: superset/Dockerfile
+    container_name: trino-superset
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    environment:
+      - SUPERSET_HOME=/app/superset_home
+      - SUPERSET_CONFIG_PATH=/app/pythonpath/superset_config.py
+      - SUPERSET_SECRET_KEY=${SUPERSET_SECRET_KEY:-trino-superset-dev-secret-key-change-me}
+      - SUPERSET_DATABASE_URI=${SUPERSET_DATABASE_URI:-postgresql+psycopg2://superset:superset@superset-db:5432/superset}
+    ports:
+      - "8089:8088"
+    volumes:
+      - superset-home:/app/superset_home
+      - ./superset/superset_config.py:/app/pythonpath/superset_config.py:ro
+    command: ["/usr/bin/run-server.sh"]
+    healthcheck:
+      test: ["CMD-SHELL", "/app/docker/docker-healthcheck.sh"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+
+volumes:
+  pg-data:
+  superset-db-data:
+  mongo-data:
+  minio-data:
+  metastore-db-data:
+  superset-home:
